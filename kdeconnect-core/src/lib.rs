@@ -1,6 +1,8 @@
 use std::{
     collections::HashMap,
+    net::IpAddr,
     sync::{Arc, OnceLock},
+    time::Instant,
 };
 use tokio::{
     select,
@@ -10,6 +12,7 @@ use tracing::{debug, info};
 
 use crate::{
     device::{Device, DeviceId, DeviceManager},
+    discovery::DialDecision,
     event::{AppEvent, ConnectionEvent, CoreEvent},
     filetransfer::{FileTransfer, TransferAdapter},
     pairing::PairingManager,
@@ -23,6 +26,7 @@ pub mod config;
 pub mod contacts;
 pub(crate) mod crypto;
 pub mod device;
+pub(crate) mod discovery;
 pub mod event;
 pub mod filetransfer;
 pub mod hidden_conversations;
@@ -39,16 +43,26 @@ pub use protocol::{PacketType, ProtocolPacket};
 
 pub static GLOBAL_CONFIG: OnceLock<config::Config> = OnceLock::new();
 
+/// The live link to a device, as last registered by `NewConnection`.
+struct LiveConnection {
+    conn_id: u64,
+    /// Peer IP of the link. Unlike `Device::address`, which can come from the
+    /// persisted identity file, this is where the device actually is now.
+    peer_ip: IpAddr,
+}
+
 pub struct KdeConnectCore {
     device_manager: Arc<DeviceManager>,
     pairing: Arc<PairingManager>,
     plugin_registry: Arc<PluginRegistry>,
     transport_rx: mpsc::UnboundedReceiver<TransportEvent>,
     writer_map: Arc<Mutex<HashMap<DeviceId, mpsc::UnboundedSender<ProtocolPacket>>>>,
-    /// Tracks the conn_id of the most recently accepted connection per device.
+    /// Tracks the most recently accepted connection per device.
     /// A `Disconnected` event whose conn_id doesn't match is from a superseded
     /// connection and is discarded so it cannot wipe a live writer_map entry.
-    conn_id_map: Arc<Mutex<HashMap<DeviceId, u64>>>,
+    conn_id_map: Arc<Mutex<HashMap<DeviceId, LiveConnection>>>,
+    /// When we last dialed each device in response to a UDP announcement.
+    last_dial: Mutex<HashMap<DeviceId, Instant>>,
     event_tx: mpsc::UnboundedSender<CoreEvent>,
     event_rx: mpsc::UnboundedReceiver<CoreEvent>,
     udp_transport: Arc<UdpTransport>,
@@ -95,6 +109,11 @@ impl KdeConnectCore {
             let _ = udp.listen().await;
         });
 
+        let udp = Arc::clone(&udp_transport);
+        tokio::spawn(async move {
+            udp.broadcast_loop().await;
+        });
+
         plugins::mpris::expose_phone_mpris(mpris_conn_rx, event_tx.clone());
 
         Ok((
@@ -105,6 +124,7 @@ impl KdeConnectCore {
                 transport_rx,
                 writer_map,
                 conn_id_map,
+                last_dial: Mutex::new(HashMap::new()),
                 event_tx,
                 event_rx,
                 udp_transport,
@@ -278,7 +298,13 @@ impl KdeConnectCore {
                 // Record this connection's ID before inserting the writer so that
                 // any Disconnected event from a previous connection that arrives
                 // concurrently will see a mismatched conn_id and be dropped.
-                self.conn_id_map.lock().await.insert(id.clone(), conn_id);
+                self.conn_id_map.lock().await.insert(
+                    id.clone(),
+                    LiveConnection {
+                        conn_id,
+                        peer_ip: addr.ip(),
+                    },
+                );
 
                 // Always replace — the phone reconnecting means the old connection
                 // is intentionally superseded. Dropping the old write_tx here causes
@@ -395,6 +421,31 @@ impl KdeConnectCore {
                     }
                 }
             }
+            TransportEvent::IdentityReceived { addr, id, name } => {
+                let live_ip = self.conn_id_map.lock().await.get(&id).map(|c| c.peer_ip);
+                let now = Instant::now();
+                let mut last_dial = self.last_dial.lock().await;
+                match discovery::dial_decision(live_ip, last_dial.get(&id).copied(), addr.ip(), now)
+                {
+                    DialDecision::Dial => {
+                        last_dial.insert(id.clone(), now);
+                        drop(last_dial);
+                        self.udp_transport.dial(addr, id, name);
+                    }
+                    DialDecision::AlreadyConnected => {
+                        debug!(
+                            "[core] {} announced itself but is already connected — not dialing",
+                            id
+                        );
+                    }
+                    DialDecision::RecentlyDialed => {
+                        debug!(
+                            "[core] {} announced itself but was dialed recently — not dialing",
+                            id
+                        );
+                    }
+                }
+            }
             TransportEvent::Disconnected { id, conn_id } => {
                 // Check whether this disconnect belongs to the connection that is
                 // currently live for this device. If conn_id_map holds a *different*
@@ -404,7 +455,7 @@ impl KdeConnectCore {
                     let guard = self.conn_id_map.lock().await;
                     guard
                         .get(&id)
-                        .map(|&current| current == conn_id)
+                        .map(|current| current.conn_id == conn_id)
                         // No entry means we never registered this connection (e.g. a
                         // Disconnected that raced ahead of its NewConnection). Treat as
                         // current so cleanup still runs if the writer entry somehow exists.
