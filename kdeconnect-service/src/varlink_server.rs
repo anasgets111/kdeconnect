@@ -42,7 +42,7 @@ pub struct VarlinkEvent {
 pub struct KdeConnectVarlinkService {
     event_sender: Arc<mpsc::UnboundedSender<AppEvent>>,
     devices: Arc<tokio::sync::Mutex<std::collections::HashMap<String, DbusDevice>>>,
-    sms_cache: Arc<tokio::sync::Mutex<Option<String>>>,
+    sms_cache: crate::dbus_interface::SmsCache,
     clipboard: Option<ClipboardHandle>,
     broadcast_tx: broadcast::Sender<VarlinkEvent>,
 }
@@ -51,7 +51,7 @@ impl KdeConnectVarlinkService {
     pub fn new(
         event_sender: Arc<mpsc::UnboundedSender<AppEvent>>,
         devices: Arc<tokio::sync::Mutex<std::collections::HashMap<String, DbusDevice>>>,
-        sms_cache: Arc<tokio::sync::Mutex<Option<String>>>,
+        sms_cache: crate::dbus_interface::SmsCache,
         clipboard: Option<ClipboardHandle>,
         broadcast_tx: broadcast::Sender<VarlinkEvent>,
     ) -> Self {
@@ -382,7 +382,7 @@ impl VarlinkInterface for KdeConnectVarlinkService {
         call: &mut dyn Call_GetCachedSms,
         device_id: String,
     ) -> varlink::Result<()> {
-        if let Some(json) = self.sms_cache.lock().await.as_ref() {
+        if let Some(json) = self.sms_cache.lock().await.get(&device_id) {
             return call.reply(json.clone());
         }
         call.reply(
@@ -485,7 +485,7 @@ impl VarlinkInterface for KdeConnectVarlinkService {
 pub async fn run_varlink_server(
     event_sender: Arc<mpsc::UnboundedSender<AppEvent>>,
     devices: Arc<tokio::sync::Mutex<std::collections::HashMap<String, DbusDevice>>>,
-    sms_cache: Arc<tokio::sync::Mutex<Option<String>>>,
+    sms_cache: crate::dbus_interface::SmsCache,
     clipboard: Option<ClipboardHandle>,
     broadcast_tx: broadcast::Sender<VarlinkEvent>,
 ) -> Result<()> {

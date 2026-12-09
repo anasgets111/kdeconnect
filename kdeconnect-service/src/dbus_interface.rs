@@ -130,6 +130,9 @@ pub(crate) async fn load_contact_photos_cache(device_id: &str) -> Option<HashMap
     }
 }
 
+/// In-memory SMS JSON per device id, in front of the on-disk `sms_cache.json`.
+pub(crate) type SmsCache = Arc<Mutex<HashMap<String, String>>>;
+
 async fn save_sms_cache(device_id: &str, messages_json: &str) {
     let path = device_cache_dir(device_id).join("sms_cache.json");
     if let Some(parent) = path.parent() {
@@ -650,14 +653,14 @@ impl DaemonInterface {
 /// SMS-specific D-Bus interface
 pub struct SmsInterface {
     event_sender: Arc<mpsc::UnboundedSender<AppEvent>>,
-    sms_cache: Arc<Mutex<Option<String>>>,
+    sms_cache: SmsCache,
 }
 
 #[interface(name = "io.github.hepp3n.kdeconnect.Sms")]
 impl SmsInterface {
     /// Return cached SMS JSON — in-memory first, disk fallback, empty if neither
     async fn get_cached_sms(&self, device_id: String) -> String {
-        if let Some(json) = self.sms_cache.lock().await.as_ref() {
+        if let Some(json) = self.sms_cache.lock().await.get(&device_id) {
             debug!("Returning in-memory SMS cache ({} bytes)", json.len());
             return json.clone();
         }
@@ -832,7 +835,7 @@ pub struct KdeConnectService {
     connection: Connection,
     event_sender: Arc<mpsc::UnboundedSender<AppEvent>>,
     devices: Arc<Mutex<HashMap<String, DbusDevice>>>,
-    sms_cache: Arc<Mutex<Option<String>>>,
+    sms_cache: SmsCache,
     clipboard: Option<ClipboardHandle>,
 }
 
@@ -972,8 +975,7 @@ impl KdeConnectService {
             .await?;
         info!("Daemon interface registered at {}", DAEMON_PATH);
 
-        let sms_cache: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-        let current_device_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let sms_cache: SmsCache = Arc::new(Mutex::new(HashMap::new()));
 
         let sms_interface = SmsInterface {
             event_sender: event_sender.clone(),
@@ -1009,7 +1011,6 @@ impl KdeConnectService {
                     &devices_clone,
                     &event_sender_clone,
                     &sms_cache,
-                    &current_device_id,
                     &broadcast_tx_clone,
                 )
                 .await
@@ -1095,15 +1096,12 @@ impl KdeConnectService {
         event: ConnectionEvent,
         devices: &Arc<Mutex<HashMap<String, DbusDevice>>>,
         event_sender: &Arc<mpsc::UnboundedSender<AppEvent>>,
-        sms_cache: &Arc<Mutex<Option<String>>>,
-        current_device_id: &Arc<Mutex<Option<String>>>,
+        sms_cache: &SmsCache,
         broadcast_tx: &broadcast::Sender<crate::varlink_server::VarlinkEvent>,
     ) -> Result<()> {
         match event {
             ConnectionEvent::Connected((device_id, device)) => {
                 info!("Device connected: {} ({})", device.name, device_id.0);
-
-                *current_device_id.lock().await = Some(device_id.0.clone());
 
                 let is_paired = matches!(device.pair_state, PairState::Paired);
                 let dbus_device = DbusDevice {
@@ -1167,9 +1165,9 @@ impl KdeConnectService {
                         }
                     }
 
-                    if sms_cache.lock().await.is_none() {
+                    if !sms_cache.lock().await.contains_key(&did) {
                         if let Some(cached_sms) = load_sms_cache(&did).await {
-                            *sms_cache.lock().await = Some(cached_sms);
+                            sms_cache.lock().await.insert(did.clone(), cached_sms);
                             debug!("Seeded in-memory SMS cache from disk on connect");
                         }
                     }
@@ -1180,8 +1178,6 @@ impl KdeConnectService {
             }
             ConnectionEvent::DevicePaired((device_id, device)) => {
                 info!("Device paired: {} ({})", device.name, device_id.0);
-
-                *current_device_id.lock().await = Some(device_id.0.clone());
 
                 let dbus_device = DbusDevice {
                     id: device_id.0.clone(),
@@ -1287,11 +1283,6 @@ impl KdeConnectService {
                     });
                 }
 
-                let mut cid = current_device_id.lock().await;
-                if cid.as_deref() == Some(&device_id.0) {
-                    *cid = None;
-                }
-
                 let iface_ref = connection
                     .object_server()
                     .interface::<_, DaemonInterface>(DAEMON_PATH)
@@ -1370,7 +1361,7 @@ impl KdeConnectService {
                 }
                 debug!("PairStateChanged signal emitted for {}", device_id.0);
             }
-            ConnectionEvent::SmsMessages(sms_data) => {
+            ConnectionEvent::SmsMessages((device_id, sms_data)) => {
                 info!(
                     "SMS messages received: {} messages",
                     sms_data.messages.len()
@@ -1379,11 +1370,12 @@ impl KdeConnectService {
                 let messages_json = serde_json::to_string(&sms_data)?;
                 debug!("SMS JSON size: {} bytes", messages_json.len());
 
-                *sms_cache.lock().await = Some(messages_json.clone());
+                sms_cache
+                    .lock()
+                    .await
+                    .insert(device_id.0.clone(), messages_json.clone());
 
-                if let Some(did) = current_device_id.lock().await.as_deref() {
-                    save_sms_cache(did, &messages_json).await;
-                }
+                save_sms_cache(&device_id.0, &messages_json).await;
 
                 let iface_ref = connection
                     .object_server()
@@ -1394,12 +1386,10 @@ impl KdeConnectService {
                     .await?;
                 debug!("SMS D-Bus signal emitted");
             }
-            ConnectionEvent::ContactsReceived(contacts) => {
+            ConnectionEvent::ContactsReceived((device_id, contacts)) => {
                 info!("Contacts received: {} entries", contacts.len());
 
-                if let Some(did) = current_device_id.lock().await.as_deref() {
-                    save_contacts_cache(did, &contacts).await;
-                }
+                save_contacts_cache(&device_id.0, &contacts).await;
 
                 let contacts_json = serde_json::to_string(&contacts)?;
 
@@ -1412,12 +1402,10 @@ impl KdeConnectService {
                     .await?;
                 debug!("Contacts D-Bus signal emitted");
             }
-            ConnectionEvent::ContactPhotosReceived(photos) => {
+            ConnectionEvent::ContactPhotosReceived((device_id, photos)) => {
                 info!("Contact photos received: {} entries", photos.len());
 
-                if let Some(did) = current_device_id.lock().await.as_deref() {
-                    save_contact_photos_cache(did, &photos).await;
-                }
+                save_contact_photos_cache(&device_id.0, &photos).await;
 
                 let photos_json = serde_json::to_string(&photos)?;
 
@@ -1511,7 +1499,7 @@ impl KdeConnectService {
                 // The D-Bus signal is the primary mechanism — the applet
                 // subscription delivers it immediately and opens the popup.
             }
-            ConnectionEvent::ClipboardReceived(content) => {
+            ConnectionEvent::ClipboardReceived((device_id, content)) => {
                 info!("Clipboard received ({} bytes)", content.len());
 
                 let iface_ref = connection
@@ -1533,12 +1521,16 @@ impl KdeConnectService {
 
                 let _ = broadcast_tx.send(crate::varlink_server::VarlinkEvent {
                     event_type: "clipboard_received".into(),
-                    device_id: current_device_id.lock().await.clone().unwrap_or_default(),
+                    device_id: device_id.0,
                     clipboard_content: Some(content),
                     ..Default::default()
                 });
             }
-            ConnectionEvent::ClipboardConnectReceived { content, timestamp } => {
+            ConnectionEvent::ClipboardConnectReceived {
+                device_id,
+                content,
+                timestamp,
+            } => {
                 let iface_ref = connection
                     .object_server()
                     .interface::<_, DaemonInterface>(DAEMON_PATH)
@@ -1577,19 +1569,12 @@ impl KdeConnectService {
                     .await?;
                 let _ = broadcast_tx.send(crate::varlink_server::VarlinkEvent {
                     event_type: "clipboard_received".into(),
-                    device_id: current_device_id.lock().await.clone().unwrap_or_default(),
+                    device_id: device_id.0,
                     clipboard_content: Some(content),
                     ..Default::default()
                 });
             }
-            ConnectionEvent::StateUpdated(state) => {
-                let device_id = match current_device_id.lock().await.clone() {
-                    Some(id) => id,
-                    None => {
-                        debug!("StateUpdated but no current device id");
-                        return Ok(());
-                    }
-                };
+            ConnectionEvent::StateUpdated((DeviceId(device_id), state)) => {
                 let iface_ref = connection
                     .object_server()
                     .interface::<_, DaemonInterface>(DAEMON_PATH)
