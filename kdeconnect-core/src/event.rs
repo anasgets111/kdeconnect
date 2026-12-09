@@ -68,19 +68,20 @@ pub enum AppEvent {
 
 #[derive(Debug, Clone)]
 pub enum ConnectionEvent {
-    ClipboardReceived(String),
+    ClipboardReceived((DeviceId, String)),
     ClipboardConnectReceived {
+        device_id: DeviceId,
         content: String,
         timestamp: Option<u64>,
     },
     Connected((DeviceId, Device)),
     DevicePaired((DeviceId, Device)),
     Disconnected(DeviceId),
-    StateUpdated(DeviceState),
+    StateUpdated((DeviceId, DeviceState)),
     PairStateChanged((DeviceId, PairState)),
     Mpris((DeviceId, Mpris)),
-    SmsMessages(SmsMessages),
-    ContactsReceived(HashMap<String, String>),
+    SmsMessages((DeviceId, SmsMessages)),
+    ContactsReceived((DeviceId, HashMap<String, String>)),
     /// A shared file was fully saved. Payload is (device_id, local path).
     FileReceived((DeviceId, std::path::PathBuf)),
     FileTransferProgress(crate::filetransfer::TransferInfo),
@@ -105,5 +106,5 @@ pub enum ConnectionEvent {
     /// vcards already being parsed for `ContactsReceived`. Kept as base64
     /// the whole way to the UI (same as SMS thumbnails) rather than
     /// decoding here only to re-encode for the D-Bus signal/cache.
-    ContactPhotosReceived(HashMap<String, String>),
+    ContactPhotosReceived((DeviceId, HashMap<String, String>)),
 }
