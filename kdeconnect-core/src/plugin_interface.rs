@@ -136,7 +136,7 @@ impl PluginRegistry {
             }
             PacketType::Battery => {
                 if let Ok(battery) = serde_json::from_value::<Battery>(body) {
-                    battery.received_packet(connection_tx).await;
+                    battery.received_packet(&device, connection_tx).await;
                 }
             }
             PacketType::BatteryRequest => {
@@ -176,7 +176,7 @@ impl PluginRegistry {
                         "Successfully parsed {} SMS messages",
                         sms_messages.messages.len()
                     );
-                    sms_messages.received_packet(connection_tx).await;
+                    sms_messages.received_packet(&device, connection_tx).await;
                 } else {
                     warn!("Failed to parse SMS messages packet: {:?}", body);
                 }
@@ -247,28 +247,38 @@ impl PluginRegistry {
                     remote_photo_count
                 );
                 if !contacts.is_empty() {
-                    let _ = connection_tx.send(ConnectionEvent::ContactsReceived(contacts));
+                    let _ = connection_tx.send(ConnectionEvent::ContactsReceived((
+                        device.device_id.clone(),
+                        contacts,
+                    )));
                 }
                 if !photos.is_empty() {
                     debug!("Parsed {} contact photos", photos.len());
-                    let _ = connection_tx.send(ConnectionEvent::ContactPhotosReceived(photos));
+                    let _ = connection_tx.send(ConnectionEvent::ContactPhotosReceived((
+                        device.device_id.clone(),
+                        photos,
+                    )));
                 }
             }
             PacketType::Clipboard => {
                 if let Ok(clipboard) = serde_json::from_value::<Clipboard>(body) {
-                    clipboard.received_packet(connection_tx).await;
+                    clipboard.received_packet(&device, connection_tx).await;
                 }
             }
             PacketType::ConnectivityReport => {
                 if let Ok(connectivity_rep) = serde_json::from_value::<ConnectivityReport>(body) {
-                    connectivity_rep.received_packet(connection_tx).await;
+                    connectivity_rep
+                        .received_packet(&device, connection_tx)
+                        .await;
                 }
             }
             PacketType::ClipboardConnect => {
                 if let Ok(clipboard) = serde_json::from_value::<Clipboard>(body) {
                     // The service owns the local clipboard timestamp and makes
                     // the same new-enough decision as upstream KDE Connect.
-                    clipboard.received_connect_packet(connection_tx).await;
+                    clipboard
+                        .received_connect_packet(&device, connection_tx)
+                        .await;
                 }
             }
             PacketType::MousePadKeyboardState => {
@@ -689,4 +699,99 @@ fn parse_vcard(content: &str) -> (Option<String>, Vec<String>, VcardPhoto) {
     }
 
     (name, phones, photo)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::{DeviceId, DeviceState};
+
+    fn device(id: &str) -> Device {
+        Device {
+            device_id: DeviceId(id.to_string()),
+            ..Default::default()
+        }
+    }
+
+    async fn dispatch_to(
+        registry: &PluginRegistry,
+        device: Device,
+        packet_type: PacketType,
+        body: serde_json::Value,
+    ) -> ConnectionEvent {
+        let (core_tx, _core_rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (mpris_tx, _mpris_rx) = mpsc::unbounded_channel();
+        registry
+            .dispatch(
+                device,
+                ProtocolPacket::new(packet_type, body),
+                core_tx,
+                tx,
+                mpris_tx,
+            )
+            .await;
+        rx.try_recv().expect("dispatch emitted no ConnectionEvent")
+    }
+
+    #[tokio::test]
+    async fn per_device_events_carry_the_sender_id() {
+        let registry = PluginRegistry::new();
+        let battery = |level: u8| {
+            serde_json::json!({
+                "currentCharge": level,
+                "isCharging": false,
+                "thresholdEvent": 0,
+            })
+        };
+
+        // Interleave two senders: each event must name its own device, not
+        // whichever device happened to connect last.
+        for (id, level) in [("phone", 89), ("desktop", 42)] {
+            match dispatch_to(&registry, device(id), PacketType::Battery, battery(level)).await {
+                ConnectionEvent::StateUpdated((
+                    device_id,
+                    DeviceState::Battery { level: got, .. },
+                )) => {
+                    assert_eq!(device_id.0, id);
+                    assert_eq!(got, level);
+                }
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+
+        match dispatch_to(
+            &registry,
+            device("phone"),
+            PacketType::Clipboard,
+            serde_json::json!({ "content": "hello" }),
+        )
+        .await
+        {
+            ConnectionEvent::ClipboardReceived((device_id, content)) => {
+                assert_eq!(device_id.0, "phone");
+                assert_eq!(content, "hello");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // Contacts used to be cached under the last-connected device.
+        match dispatch_to(
+            &registry,
+            device("phone"),
+            PacketType::ContactsResponseVcards,
+            serde_json::json!({
+                "uids": ["1"],
+                "1": "BEGIN:VCARD\nFN:Alice\nTEL:+100\nEND:VCARD",
+            }),
+        )
+        .await
+        {
+            ConnectionEvent::ContactsReceived((device_id, contacts)) => {
+                assert_eq!(device_id.0, "phone");
+                assert_eq!(contacts.get("+100").map(String::as_str), Some("Alice"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
 }
