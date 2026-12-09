@@ -14,7 +14,7 @@ use socket2::TcpKeepalive;
 use tokio::{
     io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt, BufReader, split},
     net::{TcpListener, TcpStream, UdpSocket},
-    sync::{Mutex, mpsc},
+    sync::{Mutex, Notify, mpsc},
     time::MissedTickBehavior,
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector};
@@ -61,6 +61,13 @@ pub enum TransportEvent {
         write_tx: mpsc::UnboundedSender<ProtocolPacket>,
         /// Unique ID for this connection instance.
         conn_id: u64,
+    },
+    /// A peer announced itself over UDP. Core decides whether to dial it
+    /// back (see `discovery::dial_decision`) and calls `UdpTransport::dial`.
+    IdentityReceived {
+        addr: SocketAddr,
+        id: DeviceId,
+        name: String,
     },
     /// Emitted when the reader loop ends (peer closed / broken pipe).
     /// `conn_id` must match the stored value for this device before core
@@ -324,7 +331,8 @@ impl TcpTransport {
 pub struct UdpTransport {
     socket: Arc<UdpSocket>,
     discovery_interval: Duration,
-    #[allow(dead_code)]
+    /// Wakes `broadcast_loop` for an immediate broadcast.
+    broadcast_now: Notify,
     event_tx: mpsc::UnboundedSender<TransportEvent>,
     identity: Arc<Identity>,
     server_config: Arc<rustls::ServerConfig>,
@@ -377,6 +385,7 @@ impl UdpTransport {
         Self {
             socket,
             discovery_interval,
+            broadcast_now: Notify::new(),
             event_tx,
             identity,
             server_config,
@@ -384,6 +393,9 @@ impl UdpTransport {
         }
     }
 
+    /// Requests an immediate identity broadcast. The first request also
+    /// starts the periodic broadcast in `broadcast_loop`; later ones only
+    /// trigger an extra send, so repeated calls never stack up timers.
     pub async fn send_identity(&self) -> anyhow::Result<()> {
         if std::env::var("KDECONNECT_DISABLE_UDP_BROADCAST").is_ok() {
             warn!("UDP broadcast disabled by environment variable");
@@ -391,28 +403,67 @@ impl UdpTransport {
         }
 
         debug!("Broadcasting UDP identity packet");
-        let interval = self.discovery_interval;
-        let udp_socket = self.socket.clone();
-
-        let packet = identity_raw(&self.identity);
-
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            let mut interval = tokio::time::interval(Duration::from_secs(interval.as_secs()));
-            interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
-
-            loop {
-                match udp_socket.send_to(packet.as_slice(), BROADCAST_ADDR).await {
-                    Ok(size) => {
-                        debug!(addr = ?BROADCAST_ADDR, packet.size = size, "Sending udp broadcast")
-                    }
-                    Err(e) => warn!(addr = ?BROADCAST_ADDR, "Failed to send UDP packet: {}", e),
-                }
-                interval.tick().await;
-            }
-        });
-
+        self.broadcast_now.notify_one();
         Ok(())
+    }
+
+    /// The single broadcaster task. Idle until the first `send_identity`,
+    /// then broadcasts every `discovery_interval` and on each later request.
+    pub async fn broadcast_loop(&self) {
+        let packet = identity_raw(&self.identity);
+        self.broadcast_now.notified().await;
+
+        let mut interval = tokio::time::interval(self.discovery_interval);
+        interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+        loop {
+            // The first tick completes immediately; an on-demand broadcast
+            // restarts the period so the next periodic one is a full interval away.
+            tokio::select! {
+                _ = interval.tick() => {}
+                _ = self.broadcast_now.notified() => interval.reset(),
+            }
+            match self.socket.send_to(packet.as_slice(), BROADCAST_ADDR).await {
+                Ok(size) => {
+                    debug!(addr = ?BROADCAST_ADDR, packet.size = size, "Sending udp broadcast")
+                }
+                Err(e) => warn!(addr = ?BROADCAST_ADDR, "Failed to send UDP packet: {}", e),
+            }
+        }
+    }
+
+    /// Dials a peer that announced itself over UDP. Connecting and the
+    /// handshake are spawned so a slow or unreachable peer can't block the
+    /// caller; success is reported as `TransportEvent::NewConnection`.
+    pub fn dial(&self, peer: SocketAddr, id: DeviceId, name: String) {
+        let identity = self.identity.clone();
+        let server_config = self.server_config.clone();
+        let client_config = self.client_config.clone();
+        let event_tx = self.event_tx.clone();
+        tokio::spawn(async move {
+            let stream = match TcpStream::connect(peer).await {
+                Ok(s) => {
+                    apply_keepalive(&s);
+                    s
+                }
+                Err(e) => {
+                    warn!(peer = ?peer, "[udp] TCP connect failed: {}", e);
+                    return;
+                }
+            };
+            complete_handshake(
+                stream,
+                identity,
+                client_config,
+                server_config,
+                true,
+                peer,
+                id,
+                name,
+                event_tx,
+            )
+            .await;
+        });
     }
 
     pub async fn listen(&self) -> anyhow::Result<()> {
@@ -447,35 +498,11 @@ impl UdpTransport {
                         info!(peer = ?peer, device_id = ?id, device_name = name, "Device supports TCP");
                     }
 
-                    // Connecting and the handshake are spawned so a slow or
-                    // unreachable peer can't block the UDP recv loop.
-                    let identity = self.identity.clone();
-                    let server_config = self.server_config.clone();
-                    let client_config = self.client_config.clone();
-                    let event_tx = self.event_tx.clone();
-                    tokio::spawn(async move {
-                        let stream = match TcpStream::connect(peer).await {
-                            Ok(s) => {
-                                apply_keepalive(&s);
-                                s
-                            }
-                            Err(e) => {
-                                warn!(peer = ?peer, "[udp] TCP connect failed: {}", e);
-                                return;
-                            }
-                        };
-                        complete_handshake(
-                            stream,
-                            identity,
-                            client_config,
-                            server_config,
-                            true,
-                            peer,
-                            id,
-                            name,
-                            event_tx,
-                        )
-                        .await;
+                    // Core owns connection state, so it decides whether to dial.
+                    let _ = self.event_tx.send(TransportEvent::IdentityReceived {
+                        addr: peer,
+                        id,
+                        name,
                     });
                 }
                 Err(e) => {
